@@ -1,0 +1,125 @@
+name: ScamShield AI CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-ci:
+    name: Backend Lint, Typecheck & Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: scamshield
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: scamshield_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --all-extras
+
+      - name: Ruff lint & format check
+        working-directory: backend
+        run: |
+          uv run ruff check app tests
+          uv run ruff format --check app tests
+
+      - name: Mypy strict type check
+        working-directory: backend
+        run: uv run mypy app
+
+      - name: Run unit & integration tests
+        working-directory: backend
+        env:
+          ENVIRONMENT: test
+          DATABASE_URL: postgresql+asyncpg://scamshield@localhost:5432/scamshield_test
+          REDIS_URL: redis://localhost:6379/0
+          JWT_SECRET_KEY: ${{ format('ci-ephemeral-jwt-key-{0}-{1}-{2}', github.run_id, github.run_number, github.sha) }}
+          AI_PROVIDER: heuristic
+        run: |
+          uv run alembic upgrade head
+          uv run pytest -v --cov=app --cov-report=term-missing
+
+      - name: Verify OpenAPI schema matches exported docs
+        working-directory: backend
+        env:
+          ENVIRONMENT: test
+        run: |
+          uv run python scripts/export_openapi.py --check
+
+      - name: Security audit (pip-audit & bandit)
+        working-directory: backend
+        run: |
+          uv run bandit -r app -ll
+          uv run pip-audit --desc
+
+  frontend-ci:
+    name: Frontend Typecheck, Lint, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: TypeScript typecheck
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: ESLint check
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Run frontend unit tests
+        working-directory: frontend
+        run: npm test
+
+      - name: Production Vite build
+        working-directory: frontend
+        run: npm run build
+
+      - name: NPM security audit
+        working-directory: frontend
+        run: npm audit --audit-level=high
